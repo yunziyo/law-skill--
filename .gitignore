@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.发票分类工作区/
+下载核对/
+分类结果_*/
+*.pdf
+*.ofd
+*.xml
+*.jpg
+*.jpeg
+*.png
+*.zip
