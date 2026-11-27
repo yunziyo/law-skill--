@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -178,6 +179,30 @@ def read_pdf_text(path: Path) -> str:
     except Exception:
         chunks = []
     return normalize_text("\n".join(chunks))
+
+
+def read_pdf_tax_stamp_text(path: Path) -> str:
+    """OCR the first-page header when a passenger invoice needs its tax-city rule."""
+    try:
+        with pdfplumber.open(path) as pdf:
+            if not pdf.pages:
+                return ""
+            image = pdf.pages[0].to_image(resolution=180).original
+            header = image.crop((0, 0, image.width, int(image.height * 0.45)))
+            buffer = io.BytesIO()
+            header.save(buffer, format="PNG")
+        env = os.environ.copy()
+        env["TESSDATA_PREFIX"] = env.get("TESSDATA_PREFIX", "/opt/homebrew/share/tessdata")
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"],
+            input=buffer.getvalue(),
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        return normalize_text(result.stdout.decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
 
 
 def read_image_text(path: Path) -> str:
@@ -744,6 +769,20 @@ def extract_route(text: str) -> tuple[str, str]:
     return "", ""
 
 
+def extract_tax_authority_city(text: str) -> str:
+    compact = re.sub(r"\s+", "", text or "")
+    city_match = re.search(
+        r"(?:国家税务总局)?([\u4e00-\u9fff]{2,6}市)(?:[\u4e00-\u9fff]{1,12}(?:区|县|新区|自治州))?税务局",
+        compact,
+    )
+    if city_match:
+        return city_match.group(1)
+    province_match = re.search(r"(?:国家税务总局)?([\u4e00-\u9fff]{2,6}省)税务局", compact)
+    if province_match:
+        return province_match.group(1)
+    return ""
+
+
 def classify_record(record: Record) -> None:
     if record.is_pdf == "否" and record.is_formal_invoice == "否":
         record.category = "非PDF文件_未分类"
@@ -767,6 +806,7 @@ def classify_record(record: Record) -> None:
     meal_location = infer_meal_location(record)
     amount = decimal_value(record.total_amount)
     start, end = extract_route(record.extracted_text)
+    tax_authority_city = extract_tax_authority_city(record.extracted_text)
     rail_keywords = ["铁路电子客票", "铁路", "火车票", "高铁票", "动车票", "火车", "高铁", "动车", "车次"]
 
     if record.is_formal_invoice == "否":
@@ -826,6 +866,12 @@ def classify_record(record: Record) -> None:
     hotel_keywords = ["酒店", "宾馆", "住宿", "客房", "民宿", "旅店", "代订房费", "订房费"]
     fixed_asset_keywords = ["手机", "电脑", "笔记本", "台式机", "汽车"]
     item_no_space = re.sub(r"\s+", "", record.item_name or "").casefold()
+    passenger_item = any(keyword in content_no_space for keyword in passenger_transport_keywords)
+
+    if passenger_item and tax_authority_city and tax_authority_city != "深圳市":
+        record.category = "差旅费"
+        record.basis = f"票面税务机关章面显示{tax_authority_city}，客运服务费按差旅费归档"
+        return
 
     def contains_any(keywords: Iterable[str]) -> bool:
         return any(keyword in content_no_space for keyword in keywords)
@@ -882,6 +928,9 @@ def classify_record(record: Record) -> None:
         return
 
     if contains_any(travel_keywords) and (contains_any(passenger_transport_keywords) or "出租汽车" in content_no_space):
+        if passenger_item and not tax_authority_city:
+            record.need_review = "是"
+            record.notes = add_note(record.notes, "未识别到税务机关章面城市，按行程/销售方口径暂分并需人工复核")
         if start and end:
             if "深圳" in start and "深圳" in end:
                 record.category = "交通费"
@@ -941,6 +990,12 @@ def classify_record(record: Record) -> None:
     if "咖啡" in item_no_space and not any(keyword in item_no_space for keyword in ["咖啡机", "咖啡设备"]):
         record.category = "职工福利费"
         record.basis = "票面项目为咖啡类饮品/食品，按当前指定口径归入职工福利费"
+        return
+
+    beverage_item_keywords = ["饮料", "软饮料", "饮用水", "矿泉水", "纯净水", "汽水", "茶饮", "乳饮料"]
+    if any(keyword in item_no_space for keyword in beverage_item_keywords):
+        record.category = "办公费"
+        record.basis = "票面商品项目为普通饮料/饮用水，按当前指定口径归入办公费；咖啡类仍归职工福利费"
         return
 
     if any(keyword in item_no_space for keyword in meal_service_keywords) or (contains_any(meal_service_keywords) and not any(keyword in item_no_space for keyword in hotel_keywords)):
@@ -1218,6 +1273,11 @@ def main() -> None:
         is_structured_source = suffix in STRUCTURED_INVOICE_SUFFIXES
         if is_pdf or is_image:
             text = read_pdf_text(path) if is_pdf else read_image_text(path)
+            compact_text = re.sub(r"\s+", "", text)
+            if is_pdf and any(keyword in compact_text for keyword in ["旅客运输服务", "客运服务费", "客运服务"]):
+                stamp_text = read_pdf_tax_stamp_text(path)
+                if stamp_text:
+                    text = normalize_text(f"{text}\n{stamp_text}")
             content_for_fields = normalize_text(f"{text}\n{path.name}")
             buyer, seller = extract_buyer_seller(content_for_fields)
             formal = looks_like_formal_invoice(content_for_fields, path.name)
@@ -1471,12 +1531,13 @@ def main() -> None:
         "2. 铁路电子客票、火车票、高铁票、动车票统一归入差旅费，不按交通费处理。",
         "3. 只有票面项目为烟酒或深圳本地住宿归入招待费；咖啡类归入职工福利费；普通餐饮在深圳本地归职工福利费，外地归差旅费。销售方名称中的酒楼/茶餐厅和接待字样不触发招待费。",
         "4. 酒店、住宿、客房、民宿、代订房费按住宿规则判断：深圳本地住宿优先归入招待费，深圳市外住宿归入差旅费。",
-        "5. 网约车/客运发票优先看起止地；未识别到起止地时，只有销售方名称含“深圳”才归交通费，否则归差旅费。旅客运输服务/客运服务费不等于自动交通费。",
-        "6. 销售方为广州、山东等深圳市外主体的旅客运输服务/客运服务费，如未显示深圳市内起止地，归入差旅费。",
-        "7. 汽油、充电、停车等统一归入车辆使用费用。",
-        "8. 快递、收派、配送等办公服务归入办公费；如实际业务用途不明，在备注中提示复核。",
-        "9. 购买方缺失或不是北京大成（深圳）律师事务所（中英文括号均可）的正式发票，会单独归入购买方异常_待人工确认。",
-        "10. 服务内容过泛、文本无法读取等情况已标记人工复核。",
+        "5. 客运服务费/旅客运输服务先读税务机关章面城市：非深圳市归差旅费；深圳市或章面城市无法识别时，再按起止地和销售方判断。章面城市无法识别时标记人工复核。",
+        "6. 普通饮料、软饮料、饮用水、矿泉水、纯净水、茶饮等归办公费；咖啡类饮品/食品继续归职工福利费；烟酒按招待费规则优先处理。",
+        "7. 销售方为广州、山东等深圳市外主体的旅客运输服务/客运服务费，如未显示深圳市内起止地，归入差旅费。",
+        "8. 汽油、充电、停车等统一归入车辆使用费用。",
+        "9. 快递、收派、配送等办公服务归入办公费；如实际业务用途不明，在备注中提示复核。",
+        "10. 购买方缺失或不是北京大成（深圳）律师事务所（中英文括号均可）的正式发票，会单独归入购买方异常_待人工确认。",
+        "11. 服务内容过泛、文本无法读取等情况已标记人工复核。",
         "",
         "各分类数量：",
     ]
