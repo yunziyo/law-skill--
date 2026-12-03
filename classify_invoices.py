@@ -36,6 +36,7 @@ CATEGORIES = [
     "人品薪酬",
     "固定资产",
     "不能提交的票",
+    "待扔审核",
     "购买方异常_待人工确认",
     "非发票类付款凭证_流水材料",
     "电子发票原始源文件_待清理",
@@ -71,6 +72,7 @@ FOLDER_NAME_MAP = {
     "专票_待单独处理": "05_专票_待单独处理",
     "购买方异常_待人工确认": "06_购买方异常_待人工确认",
     "电子发票原始源文件_待清理": "07_电子发票原始源文件_待清理",
+    "待扔审核": "待扔审核",
 }
 
 SHENZHEN_RELATED_BUYERS = [
@@ -570,6 +572,33 @@ def extract_total_amount(text: str, file_name: str) -> str:
     return m.group(1) if m else ""
 
 
+def extract_invoice_note_text(text: str) -> str:
+    compact = re.sub(r"\s+", "", text or "")
+    match = re.search(r"备注", compact)
+    if not match:
+        return ""
+    note = compact[match.end():]
+    stop_positions = [
+        position
+        for marker in ["开票人", "校验码", "机器编号", "电子签章", "收款人"]
+        if (position := note.find(marker)) >= 0
+    ]
+    if stop_positions:
+        note = note[: min(stop_positions)]
+    return note[:1000]
+
+
+def invoice_note_mentions_person_identity(note: str) -> bool:
+    compact = re.sub(r"\s+", "", note or "")
+    if not compact:
+        return False
+    if re.search(r"(?:姓名|乘机人|旅客姓名|乘客姓名)[:：]?[\u4e00-\u9fff]{2,4}", compact):
+        return True
+    if any(marker in compact for marker in ["乘机", "旅客", "乘客", "身份证", "证件号", "护照"]):
+        return True
+    return False
+
+
 def looks_like_formal_invoice(text: str, file_name: str) -> bool:
     content = text + "\n" + file_name
     compact_content = re.sub(r"\s+", "", content)
@@ -829,7 +858,11 @@ def classify_record(record: Record) -> None:
 
     item_no_space = re.sub(r"\s+", "", record.item_name or "").casefold()
     finance_disallowed_item_keywords = ["拍立得", "instax", "mini相纸", "数码产品及配件", "鲜花", "花束", "花卉", "夜灯"]
-    if any(keyword in item_no_space for keyword in finance_disallowed_item_keywords):
+    matched_disallowed_keywords = [
+        keyword for keyword in finance_disallowed_item_keywords if keyword in item_no_space
+    ]
+    mouse_is_specific_office_item = "鼠标" in item_no_space and set(matched_disallowed_keywords) <= {"数码产品及配件"}
+    if matched_disallowed_keywords and not mouse_is_specific_office_item:
         record.category = "不能提交的票"
         record.basis = "票面商品属于财务反馈确认的不能提交类别"
         record.notes = add_note(record.notes, "依据财务反馈，拍立得/相纸、数码产品配件、鲜花花束或夜灯归为不能提交")
@@ -842,15 +875,23 @@ def classify_record(record: Record) -> None:
         record.notes = add_note(record.notes, f"购买方需复核：{record.buyer or '未识别'}")
         return
 
+    flight_keywords = ["机票款", "机票", "航空客票", "航空运输", "飞机票"]
+    note_text = extract_invoice_note_text(record.extracted_text)
+    if any(keyword in content_no_space for keyword in flight_keywords) and invoice_note_mentions_person_identity(note_text):
+        record.category = "待扔审核"
+        record.need_review = "是"
+        record.basis = "机票/航空票备注含乘机人姓名或身份信息，需律师确认是否为本所人员及报销资格"
+        record.notes = add_note(record.notes, "待经办律师确认乘机人身份后再决定报销归类")
+        return
+
     if any(k in content_no_space for k in rail_keywords) or ("电子客票" in content_no_space and any(k in content_no_space for k in ["铁路", "车次", "火车", "高铁", "动车", "站"])):
         record.category = "差旅费"
         record.basis = "票面含铁路/火车/高铁/动车出行信息，按差旅费归档，不按市内交通费处理"
         return
 
-    office_keywords = ["办公", "耗材", "清洁", "饮用水", "绿化", "快递", "邮费", "收派服务", "配送服务", "百度网盘", "投标", "电子交易"]
+    office_keywords = ["办公", "耗材", "清洁", "饮用水", "绿化", "快递", "邮费", "收派服务", "配送服务", "百度网盘", "投标", "电子交易", "鼠标"]
     comm_keywords = ["通信服务", "手机话费", "话费", "电信", "移动", "联通", "电话费"]
     vehicle_keywords = ["汽油", "柴油", "成品油", "充电", "电费", "停车", "停放", "车辆停放服务", "通行费", "过路费", "过桥费", "维修"]
-    flight_keywords = ["机票款", "机票", "航空客票", "航空运输", "飞机票"]
     passenger_transport_keywords = ["旅客运输服务", "客运服务费", "客运服务"]
     travel_keywords = ["运输服务", "客运服务费", "旅客运输服务", "机票款", "机票", "航空", "航空客票", "航空运输", "飞机票", "船票", "滴滴", "高德", "代驾", "约车", "出行", "租赁服务"]
     meal_service_keywords = ["餐饮服务", "餐饮费", "餐费", "餐饮", "饮食服务", "餐饮消费"]
@@ -1529,10 +1570,12 @@ def main() -> None:
         "0.2 OFD/XML 作为电子发票原始源文件登记到“电子发票原始源文件_待清理”，并写入《原始源文件清单.csv》；它们不作为最终报销分类材料长期保留，确认 PDF/图片分类结果无误后可按清理清单处理。",
         "1. 输出分类必须使用系统费用类型名称：办公费、招待费、通讯费、交通费、差旅费、车辆使用费用、会务费、培训费、职工福利费、业务咨询费；不得输出“办公类”“餐饮类”“交通类”“住宿类”“商品类”“差旅类”等泛分类。",
         "2. 铁路电子客票、火车票、高铁票、动车票统一归入差旅费，不按交通费处理。",
+        "2.1 机票、航空客票备注出现乘机人姓名或身份/证件信息时，放入待扔审核并由经办律师确认身份及报销资格；确认前不直接归入差旅费或不能提交的票。",
         "3. 只有票面项目为烟酒或深圳本地住宿归入招待费；咖啡类归入职工福利费；普通餐饮在深圳本地归职工福利费，外地归差旅费。销售方名称中的酒楼/茶餐厅和接待字样不触发招待费。",
         "4. 酒店、住宿、客房、民宿、代订房费按住宿规则判断：深圳本地住宿优先归入招待费，深圳市外住宿归入差旅费。",
         "5. 客运服务费/旅客运输服务先读税务机关章面城市：非深圳市归差旅费；深圳市或章面城市无法识别时，再按起止地和销售方判断。章面城市无法识别时标记人工复核。",
         "6. 普通饮料、软饮料、饮用水、矿泉水、纯净水、茶饮等归办公费；咖啡类饮品/食品继续归职工福利费；烟酒按招待费规则优先处理。",
+        "6.1 普通电脑鼠标、办公鼠标归入办公费，不按数码配件规则放入不能提交的票。",
         "7. 销售方为广州、山东等深圳市外主体的旅客运输服务/客运服务费，如未显示深圳市内起止地，归入差旅费。",
         "8. 汽油、充电、停车等统一归入车辆使用费用。",
         "9. 快递、收派、配送等办公服务归入办公费；如实际业务用途不明，在备注中提示复核。",
